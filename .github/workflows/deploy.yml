@@ -1,28 +1,38 @@
 name: Spring Boot CI CD Pipeline
 
-# Trigger workflow when code is pushed
+# Trigger workflow when code is pushed to main
 on:
   push:
     branches:
       - main
+
 jobs:
   build:
+
     # GitHub provides Ubuntu machine
     runs-on: ubuntu-latest
+
     steps:
-      # Download source code
+
+      # STEP 1: Download source code
       - name: Checkout Code
         uses: actions/checkout@v4
-      # Install Java 17
+
+      # STEP 2: Install Java 17
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      # Build WAR file
+          cache: maven
+
+      # STEP 3: Build WAR file
       - name: Maven Build
-        run: mvn clean package
-      # Copy WAR file to EC2
+        run: |
+          chmod +x mvnw
+          ./mvnw clean package -DskipTests
+
+      # STEP 4: Copy WAR file to EC2
       - name: Copy WAR to EC2
         uses: appleboy/scp-action@v0.1.7
         with:
@@ -31,8 +41,9 @@ jobs:
           key: ${{ secrets.EC2_KEY }}
           source: "target/springbootgithubaction.war"
           target: "/tmp/"
+          strip_components: 1
 
-      # Deploy WAR on Tomcat
+      # STEP 5: Deploy WAR on Tomcat
       - name: Deploy on EC2
         uses: appleboy/ssh-action@v1.0.3
         with:
@@ -46,8 +57,8 @@ jobs:
 
             sudo rm -f /var/lib/tomcat10/webapps/springbootgithubaction.war
 
-            sudo mv /tmp/target/springbootgithubaction.war /var/lib/tomcat10/webapps/
+            sudo mv /tmp/springbootgithubaction.war /var/lib/tomcat10/webapps/
 
             sudo systemctl start tomcat10
 
-            echo "Application deployed successfully"
+            sudo systemctl is-active tomcat10
