@@ -1,64 +1,150 @@
-name: Spring Boot CI CD Pipeline
+name: Spring Boot JSP CI CD Pipeline
 
-# Trigger workflow when code is pushed to main
+# Run pipeline when code is pushed to master
 on:
   push:
     branches:
       - main
 
+  # Allow manual execution
+  workflow_dispatch:
+
+# Give read permission to repository contents
+permissions:
+  contents: read
+
 jobs:
+
+  # JOB 1: BUILD APPLICATION
   build:
 
-    # GitHub provides Ubuntu machine
     runs-on: ubuntu-latest
 
     steps:
 
-      # STEP 1: Download source code
+      # Download source code
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # STEP 2: Install Java 17
-      - name: Setup Java
+      # Install Java 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
 
-      # STEP 3: Build WAR file
+      # Build WAR file
       - name: Maven Build
+        run: mvn -B clean verify
+
+      # Check WAR file
+      - name: Check WAR File
+        run: test -f target/springbootgithubaction.war
+
+      # Upload WAR as artifact
+      - name: Upload WAR Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: springboot-war
+          path: target/springbootgithubaction.war
+          if-no-files-found: error
+
+  # JOB 2: DEPLOY APPLICATION
+  deploy:
+
+    runs-on: ubuntu-latest
+
+    needs: build
+
+    steps:
+
+      # Download generated WAR
+      - name: Download WAR Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: springboot-war
+          path: deploy
+
+      # Configure SSH
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
-          chmod +x mvnw
-          ./mvnw clean package -DskipTests
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
 
-      # STEP 4: Copy WAR file to EC2
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+
+      # Copy WAR file to EC2
       - name: Copy WAR to EC2
-        uses: appleboy/scp-action@v0.1.7
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER }}
-          key: ${{ secrets.EC2_KEY }}
-          source: "target/springbootgithubaction.war"
-          target: "/tmp/"
-          strip_components: 1
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
 
-      # STEP 5: Deploy WAR on Tomcat
-      - name: Deploy on EC2
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER }}
-          key: ${{ secrets.EC2_KEY }}
-          script: |
-            sudo systemctl stop tomcat10
+          scp -i ~/.ssh/ec2_key \
+          deploy/springbootgithubaction.war \
+          "$EC2_USER@$EC2_HOST:/tmp/springbootgithubaction.war"
 
-            sudo rm -rf /var/lib/tomcat10/webapps/springbootgithubaction
+      # Deploy WAR into Tomcat
+      - name: Deploy to Tomcat
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/ec2_key \
+          "$EC2_USER@$EC2_HOST" 'bash -s' <<'REMOTE'
 
-            sudo rm -f /var/lib/tomcat10/webapps/springbootgithubaction.war
+          set -e
 
-            sudo mv /tmp/springbootgithubaction.war /var/lib/tomcat10/webapps/
+          # Stop Tomcat
+          sudo systemctl stop tomcat11
 
-            sudo systemctl start tomcat10
+          # Remove old application
+          sudo rm -rf /opt/tomcat/webapps/springbootgithubaction
+          sudo rm -f /opt/tomcat/webapps/springbootgithubaction.war
 
-            sudo systemctl is-active tomcat10
+          # Copy new WAR file
+          sudo install -o tomcat -g tomcat -m 0644 \
+          /tmp/springbootgithubaction.war \
+          /opt/tomcat/webapps/springbootgithubaction.war
+
+          # Remove temporary WAR
+          rm -f /tmp/springbootgithubaction.war
+
+          # Start Tomcat
+          sudo systemctl start tomcat11
+
+          REMOTE
+
+      # Verify application
+      - name: Verify Deployment
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/ec2_key \
+          "$EC2_USER@$EC2_HOST" 'bash -s' <<'REMOTE'
+
+          # Wait for application deployment
+          for i in {1..30}
+          do
+            if curl -fsS http://127.0.0.1:8080/springbootgithubaction/ > /dev/null
+            then
+              echo "Application deployed successfully"
+              exit 0
+            fi
+
+            echo "Waiting for application..."
+            sleep 2
+          done
+
+          # Show Tomcat logs if deployment fails
+          sudo journalctl -u tomcat11 -n 100 --no-pager
+
+          exit 1
+
+          REMOTE
